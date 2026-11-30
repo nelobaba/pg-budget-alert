@@ -1,0 +1,11 @@
+region                 = "us-east-1"
+db_instance_identifier = "litellm-db"
+cc_emails              = ["llm-platform@example.com"]
+
+# Private RDS without a NAT gateway:
+# create_lambda_vpc_endpoint = true
+# vpc_id                     = "vpc-0123456789abcdef0"
+# endpoint_subnet_ids        = ["subnet-aaa", "subnet-bbb"]
+# rds_security_group_id      = "sg-0123456789abcdef0"
+
+# alarm_sns_topic_arn = "arn:aws:sns:us-east-1:111122223333:ops-alerts"

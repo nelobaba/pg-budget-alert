@@ -1,0 +1,15 @@
+{
+  "name": "budget-alert-mailer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Emails LiteLLM key owners when RDS reports a budget threshold crossing",
+  "scripts": {
+    "build": "rm -rf build && tsc",
+    "test": "npm run build && node --test build/test/*.test.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}
