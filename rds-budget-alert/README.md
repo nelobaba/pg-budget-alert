@@ -1,6 +1,6 @@
 # rds-budget-alert
 
-Alerts a LiteLLM virtual-key owner when the key's spend reaches **50% of its `max_budget`**. The trigger runs inside the LiteLLM RDS PostgreSQL database, and the email is sent by a Lambda function that the database invokes.
+Alerts a LiteLLM virtual-key owner when the key's spend reaches **50%, 75% and 90% of its `max_budget`** (configurable). The trigger runs inside the LiteLLM RDS PostgreSQL database, and the email is sent by a Lambda function that the database invokes.
 
 > **Current status: log-only.** The Lambda renders the alert email and writes it to CloudWatch Logs; it does not call SES yet. To switch to real email, see [`docs/LAB.md` Part 3](docs/LAB.md#part-3-next-step-send-real-email-with-ses).
 
@@ -10,7 +10,7 @@ Alerts a LiteLLM virtual-key owner when the key's spend reaches **50% of its `ma
 
 ```
 LiteLLM proxy ──UPDATE spend──▶ "LiteLLM_VerificationToken"
-                                     │ AFTER UPDATE trigger (crossed 50%?)
+                                     │ AFTER UPDATE trigger (crossed 50/75/90%?)
                                      ▼
                           budget_alerts.outbox   UNIQUE(key, pct, budget period)
                                      │ pg_cron, every 30 s: budget_alerts.dispatch()
@@ -100,8 +100,10 @@ FROM budget_alerts.outbox ORDER BY id DESC LIMIT 5;
 ## Configuration
 
 ```sql
--- Thresholds (percent of max_budget). One row and one email per threshold crossed.
-UPDATE budget_alerts.settings SET thresholds = '{50,80,100}';
+-- Thresholds (percent of max_budget). Default: '{50,75,90}'.
+-- Each threshold alerts once per budget period. If one spend write crosses several,
+-- only the highest is sent; the lower rows are kept with superseded_by set.
+UPDATE budget_alerts.settings SET thresholds = '{50,75,90}';
 
 -- Give up on a row after N failed dispatch attempts (default 10).
 UPDATE budget_alerts.settings SET max_attempts = 20;
@@ -113,8 +115,8 @@ Lambda environment variable (set via Terraform): `CC_EMAILS` (comma-separated).
 
 | Check | Query / signal |
 |---|---|
-| Backlog | `SELECT count(*) FROM budget_alerts.outbox WHERE dispatched_at IS NULL AND created_at < now() - interval '5 min'` should be 0 |
-| Gave up | `SELECT * FROM budget_alerts.outbox WHERE dispatched_at IS NULL AND attempts >= (SELECT max_attempts FROM budget_alerts.settings)` |
+| Backlog | `SELECT count(*) FROM budget_alerts.outbox WHERE dispatched_at IS NULL AND superseded_by IS NULL AND created_at < now() - interval '5 min'` should be 0 |
+| Gave up | `SELECT * FROM budget_alerts.outbox WHERE dispatched_at IS NULL AND superseded_by IS NULL AND attempts >= (SELECT max_attempts FROM budget_alerts.settings)` |
 | Scheduler | `SELECT * FROM cron.job_run_details ORDER BY start_time DESC LIMIT 20` |
 | Lambda failures | CloudWatch alarms `budget-alert-mailer-errors` and `budget-alert-mailer-dlq-not-empty` |
 | Resend a row | `UPDATE budget_alerts.outbox SET dispatched_at = NULL, attempts = 0 WHERE id = ...` |
@@ -126,7 +128,7 @@ Lambda environment variable (set via Terraform): `CC_EMAILS` (comma-separated).
 PG_BIN=/opt/homebrew/opt/postgresql@16/bin ./test/sql/run.sh
 ```
 
-`test/sql/run.sh` starts a throwaway PostgreSQL, creates the LiteLLM tables the trigger uses, and replaces `aws_lambda` with a stub that records invocations. It then runs ten scenarios: crossing, dedup, dispatch, budget reset, no budget, `max_budget` change, Lambda outage and retry, multiple thresholds, and a trigger failure that must not block the write.
+`test/sql/run.sh` starts a throwaway PostgreSQL, creates the LiteLLM tables the trigger uses, and replaces `aws_lambda` with a stub that records invocations. It then runs 13 scenarios: default thresholds, crossing, dedup, dispatch, stepping through 75/90, budget reset, no budget, `max_budget` change, Lambda outage and retry, a multi-threshold jump that sends only the highest, custom thresholds, and a trigger failure that must not block the write.
 
 ## Limitations
 

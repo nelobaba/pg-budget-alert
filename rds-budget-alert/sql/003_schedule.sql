@@ -17,6 +17,8 @@ SELECT cron.schedule_in_database(
 SELECT cron.schedule_in_database(
   'budget-alert-outbox-cleanup',
   '17 3 * * *',                         -- daily, 03:17 UTC
-  $$DELETE FROM budget_alerts.outbox WHERE dispatched_at < now() - interval '90 days'$$,
+  $$DELETE FROM budget_alerts.outbox
+    WHERE created_at < now() - interval '90 days'
+      AND (dispatched_at IS NOT NULL OR superseded_by IS NOT NULL)$$,
   :'litellm_db'
 );

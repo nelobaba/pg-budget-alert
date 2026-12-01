@@ -1,10 +1,10 @@
 # Lab: Build a PostgreSQL Budget Alert for LiteLLM
 
-**Goal:** when a LiteLLM virtual key's spend reaches **50% of its `max_budget`**, PostgreSQL detects it and invokes a Lambda. The Lambda logs the alert email it *would* send. Real email through SES comes later (see [Part 3](#part-3-next-step-send-real-email-with-ses)).
+**Goal:** when a LiteLLM virtual key's spend reaches **50%, 75% or 90% of its `max_budget`**, PostgreSQL detects it and invokes a Lambda. The Lambda logs the alert email it *would* send. Real email through SES comes later (see [Part 3](#part-3-next-step-send-real-email-with-ses)).
 
 | | |
 |---|---|
-| **Time** | Part 1: about 45 min (local, free). Part 2: about 60 min (AWS, a few cents) |
+| **Time** | Part 1: about 60 min (local, free). Part 2: about 60 min (AWS, a few cents) |
 | **You will build** | A spend trigger, an outbox table, a dispatcher, a pg_cron schedule, and a Lambda |
 | **Architecture** | [`ARCHITECTURE.md`](ARCHITECTURE.md). Keep the diagram open while you work |
 
@@ -78,7 +78,7 @@ VALUES
 SQL
 ```
 
-The key `alice-dev` has a **$100 budget**, so the alert should fire at **$50**.
+The key `alice-dev` has a **$100 budget**, so alerts should fire at **$50, $75 and $90**.
 
 > **Why double quotes?** Prisma creates mixed-case table names, so they must be quoted in SQL: `"LiteLLM_VerificationToken"`.
 
@@ -87,22 +87,25 @@ The key `alice-dev` has a **$100 budget**, so the alert should fire at **$50**.
 Open `sql/001_outbox_and_trigger.sql` and read it before applying it. It does four things:
 
 1. **`budget_alerts` schema.** It keeps your objects away from the `public` schema, which LiteLLM's migrations manage.
-2. **`budget_alerts.settings`.** A one-row config table. `thresholds = '{50}'` sets the alert level.
-3. **`budget_alerts.outbox`.** One row per alert to send. Its key line is:
+2. **`budget_alerts.settings`.** A one-row config table. `thresholds = '{50,75,90}'` sets the alert levels as percentages of `max_budget`.
+3. **`budget_alerts.outbox`.** One row per threshold crossed. Two columns matter most:
 
    ```sql
+   superseded_by int,   -- set on lower thresholds when one write crosses several
    CONSTRAINT outbox_once_per_period UNIQUE (token, threshold_pct, period_key)
    ```
 
-   This constraint makes the alert fire once per key, per threshold, per budget period. `period_key` is the key's `budget_reset_at`.
-4. **The trigger.** This is the condition at its core:
+   The constraint means each threshold fires once per key, per budget period. `period_key` is the key's `budget_reset_at`.
+4. **The trigger.** It walks the thresholds from **highest to lowest** and applies this condition to each:
 
    ```sql
    IF NEW.spend >= v_limit
       AND (COALESCE(OLD.spend, 0) < v_limit OR OLD.max_budget IS DISTINCT FROM NEW.max_budget)
    ```
 
-   It fires only on the update that **crosses** the limit, or when `max_budget` changes. The whole body is wrapped in `EXCEPTION WHEN OTHERS … RAISE WARNING`, so a bug in alerting can never fail LiteLLM's spend write.
+   - It fires only on the update that **crosses** a threshold, or when `max_budget` changes.
+   - The first (highest) crossing becomes the alert to send. If the same write also crossed lower thresholds, those rows are inserted with `superseded_by = <highest>`. They are recorded, so they can never fire later, but they are **never sent**. One write that jumps past 50, 75 and 90 produces a single 90% alert.
+   - The whole body is wrapped in `EXCEPTION WHEN OTHERS … RAISE WARNING`, so a bug in alerting can never fail LiteLLM's spend write.
 
 Apply it:
 
@@ -113,7 +116,9 @@ psql -f sql/001_outbox_and_trigger.sql
 **✅ Checkpoint 1:**
 
 ```bash
-psql -c '\dt budget_alerts.*' -c "SELECT tgname FROM pg_trigger WHERE tgname = 'key_spend_budget_alert';"
+psql -c '\dt budget_alerts.*' \
+     -c "SELECT tgname FROM pg_trigger WHERE tgname = 'key_spend_budget_alert';" \
+     -c "SELECT thresholds FROM budget_alerts.settings;"
 ```
 
 ```
@@ -125,45 +130,51 @@ psql -c '\dt budget_alerts.*' -c "SELECT tgname FROM pg_trigger WHERE tgname = '
          tgname
 ------------------------
  key_spend_budget_alert
+
+ thresholds
+------------
+ {50,75,90}
 ```
 
 (The `NOTICE: trigger ... does not exist, skipping` message during apply is expected. The script drops the trigger before re-creating it so it's safe to re-run.)
 
-### Step 4: Simulate LiteLLM's spend writes
+> **Changing the thresholds:** run `UPDATE budget_alerts.settings SET thresholds = '{…}';`. It takes effect on the next spend write. Re-running `001` never overwrites an existing settings row, so a database that was installed with other thresholds keeps them.
+
+### Step 4: Simulate LiteLLM's spend writes (50%)
 
 LiteLLM writes spend with `UPDATE` statements. You'll do the same, then watch the outbox. Save the query in a shell variable:
 
 ```bash
-export OUTBOX="SELECT id, key_alias, user_email, threshold_pct, spend, max_budget, period_key, dispatched_at FROM budget_alerts.outbox ORDER BY id;"
+export OUTBOX="SELECT id, key_alias, user_email, threshold_pct, spend, superseded_by, dispatched_at IS NOT NULL AS sent FROM budget_alerts.outbox ORDER BY id;"
 ```
 
-**4a. Below the threshold ($30 of $100):**
+**4a. Below every threshold ($30 of $100):**
 
 ```bash
 psql -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 30 WHERE key_alias = 'alice-dev';" -c "$OUTBOX"
 ```
 
 ```
- id | key_alias | user_email | threshold_pct | spend | max_budget | period_key | dispatched_at
-----+-----------+------------+---------------+-------+------------+------------+---------------
+ id | key_alias | user_email | threshold_pct | spend | superseded_by | sent
+----+-----------+------------+---------------+-------+---------------+------
 (0 rows)
 ```
 
-**4b. Crossing it ($55):**
+**4b. Crossing 50% ($55):**
 
 ```bash
 psql -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 55 WHERE key_alias = 'alice-dev';" -c "$OUTBOX"
 ```
 
 ```
- id | key_alias |    user_email     | threshold_pct | spend | max_budget |     period_key      | dispatched_at
-----+-----------+-------------------+---------------+-------+------------+---------------------+---------------
-  1 | alice-dev | alice@example.com |            50 |    55 |        100 | 2026-12-31 00:00:00 |
+ id | key_alias |    user_email     | threshold_pct | spend | superseded_by | sent
+----+-----------+-------------------+---------------+-------+---------------+------
+  1 | alice-dev | alice@example.com |            50 |    55 |               | f
 ```
 
-The trigger looked up Alice's email from `"LiteLLM_UserTable"`. `dispatched_at` is empty because nothing has sent this row yet.
+The trigger looked up Alice's email from `"LiteLLM_UserTable"`. `sent` is `f` because nothing has dispatched this row yet.
 
-**4c. More spend in the same period:**
+**4c. More spend, still below 75% ($70, then $71):**
 
 ```bash
 psql -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 70 WHERE key_alias = 'alice-dev';" \
@@ -177,7 +188,7 @@ psql -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 70 WHERE key_alias = '
      1
 ```
 
-**✅ Checkpoint 2:** the count is still one row, so dedup works.
+**✅ Checkpoint 2:** the count is still one row. Dedup works, and no alert fires between thresholds.
 
 ### Step 5: Build the dispatcher with a stubbed `aws_lambda`
 
@@ -191,7 +202,8 @@ psql -v lambda_arn=arn:aws:lambda:us-east-1:111122223333:function:budget-alert-m
 
 Read `sql/002_dispatcher.sql`. `budget_alerts.dispatch()` does the following:
 
-- selects pending rows with **`FOR UPDATE SKIP LOCKED`**, so two overlapping runs never send the same row
+- selects rows that are pending (`dispatched_at IS NULL`) and **not superseded** (`superseded_by IS NULL`)
+- locks them with **`FOR UPDATE SKIP LOCKED`**, so two overlapping runs never send the same row
 - calls `aws_lambda.invoke(fn, budget_alerts.payload(r), 'Event')`
 - on `202`, sets `dispatched_at`
 - on any error, increments `attempts` and stores `last_error`. The row stays pending for the next run.
@@ -201,7 +213,7 @@ Run it by hand (pg_cron will do this every 30 s in Part 2):
 ```bash
 psql -c "SELECT budget_alerts.dispatch();" \
      -c "SELECT id, invocation_type, payload FROM aws_lambda.invocations;" \
-     -c "SELECT id, dispatched_at IS NOT NULL AS dispatched, attempts FROM budget_alerts.outbox;"
+     -c "$OUTBOX"
 ```
 
 ```
@@ -213,18 +225,18 @@ psql -c "SELECT budget_alerts.dispatch();" \
 ----+-----------------+------------------------------------------------------------------------------
   1 | Event           | {"outbox_id" : 1, "key_alias" : "alice-dev", "user_id" : "alice", "user_email" : "alice@example.com", "threshold_pct" : 50, "spend" : 55, "max_budget" : 100, "period_key" : "2026-12-31 00:00:00"}
 
- id | dispatched | attempts
-----+------------+----------
-  1 | t          |        1
+ id | key_alias |    user_email     | threshold_pct | spend | superseded_by | sent
+----+-----------+-------------------+---------------+-------+---------------+------
+  1 | alice-dev | alice@example.com |            50 |    55 |               | t
 ```
 
 Run `SELECT budget_alerts.dispatch();` again. It returns `0`, because nothing is pending.
 
-**✅ Checkpoint 3:** one invocation of type `Event`, with a payload that contains the email and amounts but **not** the key hash.
+**✅ Checkpoint 3:** one invocation of type `Event`, with a payload that contains the email, threshold and amounts but **not** the key hash.
 
 ### Step 6: Run the Lambda locally on that payload
 
-The Lambda (`lambda/src/alert.ts`) validates the payload, picks the recipients (the owner, plus `CC_EMAILS`), renders the email, and **logs it**:
+The Lambda (`lambda/src/alert.ts`) validates the payload, picks the recipients (the owner, plus `CC_EMAILS`), renders the email, and **logs it**. The threshold comes from the payload, so the Lambda needs no change for 75% or 90%.
 
 ```ts
 log(JSON.stringify({ msg: "budget alert (log-only, no email sent)", outboxId, thresholdPct, to, cc, subject, text }));
@@ -246,33 +258,124 @@ PAYLOAD=$(psql -tAc "SELECT payload FROM aws_lambda.invocations ORDER BY id DESC
 
 **✅ Checkpoint 4:** the whole pipeline works end to end on your laptop.
 
-### Step 7: Budget reset starts a new period
+### Step 7: Step through 75% and 90%
+
+Spend grows gradually in normal use, so each threshold is crossed by a separate write and gets its own alert:
+
+```bash
+psql -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 76 WHERE key_alias = 'alice-dev';" \
+     -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 91 WHERE key_alias = 'alice-dev';" \
+     -c "$OUTBOX"
+```
+
+```
+ id | key_alias |    user_email     | threshold_pct | spend | superseded_by | sent
+----+-----------+-------------------+---------------+-------+---------------+------
+  1 | alice-dev | alice@example.com |            50 |    55 |               | t
+  2 | alice-dev | alice@example.com |            75 |    76 |               | f
+  3 | alice-dev | alice@example.com |            90 |    91 |               | f
+```
+
+Dispatch them and see what the Lambda received:
+
+```bash
+psql -c "SELECT budget_alerts.dispatch();" \
+     -c "SELECT id, payload->>'threshold_pct' AS pct, payload->>'spend' AS spend FROM aws_lambda.invocations ORDER BY id;"
+```
+
+```
+ dispatch
+----------
+        2
+
+ id | pct | spend
+----+-----+-------
+  1 | 50  | 55
+  2 | 75  | 76
+  3 | 90  | 91
+```
+
+Run the Lambda on the latest payload (the 90% one):
+
+```bash
+PAYLOAD=$(psql -tAc "SELECT payload FROM aws_lambda.invocations ORDER BY id DESC LIMIT 1")
+(cd lambda && node -e 'require("./build/src/handler").handler(JSON.parse(process.argv[1]))' "$PAYLOAD")
+```
+
+```json
+{"msg":"budget alert (log-only, no email sent)","outboxId":3,"thresholdPct":90,"to":["alice@example.com"],"cc":[],"subject":"alice-dev has used 90% of its budget","text":"alice-dev has spent $91.00 of its $100.00 budget (90% threshold reached). $9.00 remains. The budget resets at 2026-12-31 00:00:00 UTC. Requests are rejected once the budget is exhausted."}
+```
+
+**✅ Checkpoint 5:** three alerts for three thresholds, each sent once.
+
+### Step 8: One write jumps past several thresholds
+
+LiteLLM batches spend, so a burst of expensive requests can move a key from below 50% to above 90% in a **single** write. Create a $10 key and jump it straight to $9.50 (95%):
+
+```bash
+psql -c "INSERT INTO \"LiteLLM_VerificationToken\" (token, key_alias, user_id, max_budget) VALUES ('hash-jump', 'jump-dev', 'alice', 10);" \
+     -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 9.5 WHERE key_alias = 'jump-dev';" \
+     -c "SELECT id, key_alias, threshold_pct, spend, superseded_by FROM budget_alerts.outbox WHERE key_alias = 'jump-dev' ORDER BY threshold_pct;"
+```
+
+```
+ id | key_alias | threshold_pct | spend | superseded_by
+----+-----------+---------------+-------+---------------
+  6 | jump-dev  |            50 |   9.5 |            90
+  5 | jump-dev  |            75 |   9.5 |            90
+  4 | jump-dev  |            90 |   9.5 |
+```
+
+The trigger ran highest-first: it inserted 90 (id 4), then 75 and 50, marking them as superseded by 90. Dispatch:
+
+```bash
+psql -c "SELECT budget_alerts.dispatch();" \
+     -c "SELECT payload->>'key_alias' AS key_alias, payload->>'threshold_pct' AS pct FROM aws_lambda.invocations ORDER BY id DESC LIMIT 1;"
+```
+
+```
+ dispatch
+----------
+        1
+
+ key_alias | pct
+-----------+-----
+ jump-dev  | 90
+```
+
+**✅ Checkpoint 6:** a single "90%" alert. The owner doesn't get three emails in the same minute, and the 50% and 75% rows can never fire later because they already exist for this period.
+
+> **Want one alert per threshold instead?** In `sql/001_outbox_and_trigger.sql`, insert `NULL` instead of `v_top` into `superseded_by`. All three rows are then dispatched.
+
+### Step 9: Budget reset starts a new period
 
 When a key's `budget_duration` elapses, LiteLLM's reset job sets `spend = 0` and moves `budget_reset_at` forward. Simulate that, then cross 50% again:
 
 ```bash
 psql -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 0, budget_reset_at = '2027-01-30 00:00:00' WHERE key_alias = 'alice-dev';" \
      -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 51 WHERE key_alias = 'alice-dev';" \
-     -c "SELECT id, spend, period_key, dispatched_at IS NOT NULL AS dispatched FROM budget_alerts.outbox ORDER BY id;"
+     -c "SELECT id, threshold_pct, spend, period_key, dispatched_at IS NOT NULL AS sent FROM budget_alerts.outbox WHERE key_alias = 'alice-dev' ORDER BY id;"
 ```
 
 ```
- id | spend |     period_key      | dispatched
-----+-------+---------------------+------------
-  1 |    55 | 2026-12-31 00:00:00 | t
-  2 |    51 | 2027-01-30 00:00:00 | f
+ id | threshold_pct | spend |     period_key      | sent
+----+---------------+-------+---------------------+------
+  1 |            50 |    55 | 2026-12-31 00:00:00 | t
+  2 |            75 |    76 | 2026-12-31 00:00:00 | t
+  3 |            90 |    91 | 2026-12-31 00:00:00 | t
+  7 |            50 |    51 | 2027-01-30 00:00:00 | f
 ```
 
-The new `period_key` creates a new alert, with no cleanup logic needed.
+The new `period_key` re-arms all three thresholds, with no cleanup logic needed. 75% and 90% will fire again in this period when spend reaches them.
 
-### Step 8: Lambda outage, then retry
+### Step 10: Lambda outage, then retry
 
 Make the stub fail the way a network error would, dispatch, and inspect the result. All commands run in a single `psql` session, so the `SET` applies:
 
 ```bash
 psql -c "SET aws_stub.fail = 'on';" \
      -c "SELECT budget_alerts.dispatch();" \
-     -c "SELECT id, attempts, last_error FROM budget_alerts.outbox WHERE dispatched_at IS NULL;"
+     -c "SELECT id, threshold_pct, attempts, last_error FROM budget_alerts.outbox WHERE dispatched_at IS NULL AND superseded_by IS NULL;"
 ```
 
 ```
@@ -280,9 +383,9 @@ psql -c "SET aws_stub.fail = 'on';" \
 ----------
         0
 
- id | attempts |                 last_error
-----+----------+--------------------------------------------
-  2 |        1 | stub: could not connect to Lambda endpoint
+ id | threshold_pct | attempts |                 last_error
+----+---------------+----------+--------------------------------------------
+  7 |            50 |        1 | stub: could not connect to Lambda endpoint
 ```
 
 "Restore the network" by running in a new session, where the stub works again:
@@ -291,15 +394,15 @@ psql -c "SET aws_stub.fail = 'on';" \
 psql -c "SELECT budget_alerts.dispatch();"     # → 1
 ```
 
-**✅ Checkpoint 5:** a failed row stays pending and is retried. After `settings.max_attempts` (10) failed attempts it's parked for a human to inspect.
+**✅ Checkpoint 7:** a failed row stays pending and is retried. After `settings.max_attempts` (10) failed attempts it's parked for a human to inspect.
 
-### Step 9 (optional): Experiment
+### Step 11 (optional): Experiment
 
-- **Several thresholds:** run `UPDATE budget_alerts.settings SET thresholds = '{50,80,100}';`. Then create a new key and set its spend to 90% in one update. You should see two rows, for 50 and 80.
-- **Lowering the budget:** set a key's spend to 40 with `max_budget = 100`, then change `max_budget` to 70. The 50% alert fires, because $40 ≥ $35.
-- **The safety net:** run `ALTER TABLE budget_alerts.outbox RENAME TO x;`, cross the threshold on a new key, and note the `WARNING`. The spend `UPDATE` still succeeds. Rename the table back afterwards.
+- **Custom thresholds:** run `UPDATE budget_alerts.settings SET thresholds = '{80}';`. Then create a new $10 key and set its spend to $7, then $8. Only the 80% row appears. Restore the default afterwards with `'{50,75,90}'`.
+- **Lowering the budget:** set a new key's spend to 40 with `max_budget = 100`, then change `max_budget` to 70. The 50% alert fires, because $40 ≥ $35, but 75% doesn't, because $40 < $52.50.
+- **The safety net:** run `ALTER TABLE budget_alerts.outbox RENAME TO x;`, cross a threshold on a new key, and note the `WARNING`. The spend `UPDATE` still succeeds. Rename the table back afterwards.
 
-### Step 10: Run the automated test suite
+### Step 12: Run the automated test suite
 
 All of the above, plus edge cases, as one script against a throwaway database:
 
@@ -307,7 +410,7 @@ All of the above, plus edge cases, as one script against a throwaway database:
 ./test/sql/run.sh      # needs initdb/pg_ctl on PATH, or PG_BIN=/path/to/postgres/bin
 ```
 
-It should end with `ALL SQL TESTS PASSED`.
+It runs 13 scenarios and should end with `ALL SQL TESTS PASSED`.
 
 ### Clean up Part 1
 
@@ -323,7 +426,7 @@ Now replace the stub with the real `aws_lambda` extension, and let **pg_cron** r
 
 > ⚠️ **Use a sandbox account.** This part creates a small, publicly reachable RDS instance (locked to your IP), a Lambda function, and IAM roles. The cost is about $0.02 per hour while it runs, so do the cleanup at the end. Don't run it against a production LiteLLM database until you've completed the lab.
 
-### Step 11: Set lab variables
+### Step 13: Set lab variables
 
 ```bash
 export AWS_REGION=us-east-1
@@ -333,7 +436,7 @@ export DB_PASSWORD='Lab-ChangeMe-2026'          # lab only
 export MY_IP="$(curl -s https://checkip.amazonaws.com)/32"
 ```
 
-### Step 12: Create a parameter group with pg_cron
+### Step 14: Create a parameter group with pg_cron
 
 pg_cron must be loaded at server start, so it goes in `shared_preload_libraries`.
 
@@ -350,7 +453,7 @@ aws rds modify-db-parameter-group \
 
 > In production you'd also set `rds.custom_dns_resolution = 1` if a private instance reaches Lambda through a VPC endpoint. This lab uses a public instance, which reaches Lambda over its security group's default allow-all egress (443).
 
-### Step 13: Create the RDS instance
+### Step 15: Create the RDS instance
 
 ```bash
 VPC_ID=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)
@@ -385,9 +488,9 @@ export PGPORT=5432 PGUSER=postgres PGPASSWORD="$DB_PASSWORD" PGDATABASE=litellm 
 psql -c "SHOW shared_preload_libraries;"
 ```
 
-**✅ Checkpoint 6:** the output includes `pg_cron`. If it doesn't, run `aws rds reboot-db-instance --db-instance-identifier $DB_ID`, wait for the instance, and check again.
+**✅ Checkpoint 8:** the output includes `pg_cron`. If it doesn't, run `aws rds reboot-db-instance --db-instance-identifier $DB_ID`, wait for the instance, and check again.
 
-### Step 14: Deploy the Lambda and the RDS → Lambda permission
+### Step 16: Deploy the Lambda and the RDS → Lambda permission
 
 ```bash
 (cd lambda && npm ci && npm test)          # produces lambda/build/src
@@ -414,7 +517,7 @@ What Terraform created (see `infra/main.tf`):
 | `aws_db_instance_role_association.lambda` | Attaches that role to your instance with feature `Lambda` |
 | CloudWatch alarms | Lambda `Errors` > 0, and DLQ depth > 0 |
 
-**✅ Checkpoint 7:**
+**✅ Checkpoint 9:**
 
 ```bash
 aws rds describe-db-instances --db-instance-identifier $DB_ID \
@@ -423,7 +526,7 @@ aws rds describe-db-instances --db-instance-identifier $DB_ID \
 
 The table shows the `budget-alert-mailer-rds-invoke` role with `FeatureName = Lambda` and `Status = ACTIVE`.
 
-### Step 15: Prove that RDS can invoke Lambda
+### Step 17: Prove that RDS can invoke Lambda
 
 Start a log tail in a **second terminal** and leave it running:
 
@@ -442,7 +545,7 @@ psql -c "SELECT status_code FROM aws_lambda.invoke(
   'Event');"
 ```
 
-**✅ Checkpoint 8:** `status_code` is `202`, and within a few seconds the log tail shows a line like this:
+**✅ Checkpoint 10:** `status_code` is `202`, and within a few seconds the log tail shows a line like this:
 
 ```
 ... INFO {"msg":"budget alert (log-only, no email sent)","outboxId":0,"thresholdPct":50,"to":["you@example.com"],"cc":["lead@example.com"],"subject":"smoke-test has used 50% of its budget",...}
@@ -450,7 +553,7 @@ psql -c "SELECT status_code FROM aws_lambda.invoke(
 
 If it fails, see [Troubleshooting](#troubleshooting).
 
-### Step 16: Install the alerting objects
+### Step 18: Install the alerting objects
 
 The lab database has no LiteLLM yet, so create the stub tables first. With a real LiteLLM pointed at this database, skip this step, because LiteLLM's migrations create the tables.
 
@@ -464,7 +567,7 @@ LITELLM_DB=litellm ./scripts/apply-sql.sh
 - `000` and `001` (extension, outbox, trigger) and `002` (dispatcher, with your `LAMBDA_ARN`) in the `litellm` database
 - `003` in the `postgres` database, which is where pg_cron lives by default (`cron.database_name`). It schedules `budget_alerts.dispatch()` every 30 seconds **in** the `litellm` database.
 
-**✅ Checkpoint 9:**
+**✅ Checkpoint 11:**
 
 ```bash
 psql -d postgres -c "SELECT jobname, schedule, database, active FROM cron.job;"
@@ -477,7 +580,7 @@ psql -d postgres -c "SELECT jobname, schedule, database, active FROM cron.job;"
  budget-alert-outbox-cleanup | 17 3 * * * | litellm  | t
 ```
 
-### Step 17: Trigger a real alert
+### Step 19: Trigger a real alert
 
 ```bash
 psql <<'SQL'
@@ -486,16 +589,30 @@ INSERT INTO "LiteLLM_VerificationToken" (token, key_alias, user_id, max_budget, 
 VALUES ('hash-alice', 'alice-dev', 'alice', 100, '30d', now() + interval '30 days');
 
 UPDATE "LiteLLM_VerificationToken" SET spend = 55 WHERE key_alias = 'alice-dev';
-SELECT id, key_alias, spend, dispatched_at FROM budget_alerts.outbox;
+SELECT id, key_alias, threshold_pct, spend, dispatched_at FROM budget_alerts.outbox;
 SQL
 ```
 
 The row starts with an empty `dispatched_at`. Within about 30 seconds:
 
 - the log tail prints `"subject":"alice-dev has used 50% of its budget"`
-- running `psql -c "SELECT id, dispatched_at, attempts, last_error FROM budget_alerts.outbox;"` shows `dispatched_at` set
+- running `psql -c "SELECT id, threshold_pct, dispatched_at, attempts, last_error FROM budget_alerts.outbox;"` shows `dispatched_at` set
 
-**✅ Checkpoint 10:** you've completed the full flow on AWS: spend write → trigger → outbox → pg_cron → `aws_lambda.invoke` → Lambda log.
+Now walk through the other two thresholds, waiting about 30 s after each so you can watch it arrive:
+
+```bash
+psql -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 76 WHERE key_alias = 'alice-dev';"   # → "75% of its budget"
+psql -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 91 WHERE key_alias = 'alice-dev';"   # → "90% of its budget"
+```
+
+Finally, check the jump behavior on AWS. A new key goes from 0 to 95% in one write, and only **one** log line should appear, for 90%:
+
+```bash
+psql -c "INSERT INTO \"LiteLLM_VerificationToken\" (token, key_alias, user_id, max_budget) VALUES ('hash-jump', 'jump-dev', 'alice', 10);" \
+     -c "UPDATE \"LiteLLM_VerificationToken\" SET spend = 9.5 WHERE key_alias = 'jump-dev';"
+```
+
+**✅ Checkpoint 12:** you've completed the full flow on AWS: spend write → trigger → outbox → pg_cron → `aws_lambda.invoke` → Lambda log.
 
 Inspect the scheduler too:
 
@@ -503,7 +620,7 @@ Inspect the scheduler too:
 psql -d postgres -c "SELECT status, return_message, start_time FROM cron.job_run_details ORDER BY start_time DESC LIMIT 5;"
 ```
 
-### Step 18 (optional): Use a real LiteLLM proxy
+### Step 20 (optional): Use a real LiteLLM proxy
 
 Point a LiteLLM proxy at this database (`DATABASE_URL=postgresql://postgres:<pw>@$PGHOST:5432/litellm`). Use a fresh database or drop the stub tables first, so that LiteLLM's migrations create the real schema. Then re-run `./scripts/apply-sql.sh`.
 
@@ -523,12 +640,14 @@ Send requests with that key until `/key/info` shows spend ≥ $0.01. About 10 s 
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `invoke` hangs or `could not connect` | No route from RDS to Lambda | The lab uses a public instance with default SG egress. For a private instance: add a NAT gateway, or a Lambda VPC endpoint plus `rds.custom_dns_resolution=1` and a reboot |
-| `AccessDeniedException` / `not authorized to perform: lambda:InvokeFunction` | Role not associated, or wrong ARN | Checkpoint 7. `LAMBDA_ARN` must match the function in the role policy |
+| `AccessDeniedException` / `not authorized to perform: lambda:InvokeFunction` | Role not associated, or wrong ARN | Checkpoint 9. `LAMBDA_ARN` must match the function in the role policy |
 | `function aws_lambda.invoke … does not exist` | Extension not installed in **this** database | `CREATE EXTENSION aws_lambda CASCADE;` in `litellm` |
-| `pg_cron can only be loaded via shared_preload_libraries` | Parameter not applied | Checkpoint 6. Reboot the instance |
+| `pg_cron can only be loaded via shared_preload_libraries` | Parameter not applied | Checkpoint 8. Reboot the instance |
 | `can only create extension in database postgres` | pg_cron must live in `cron.database_name` | Run `003` with `-d postgres` (as `apply-sql.sh` does) |
 | Outbox row with `attempts` rising and a `last_error` | Dispatch failing | Read `last_error`. Fix it and the row is retried automatically |
 | No outbox row after the UPDATE | Not a crossing, already alerted this period, or `max_budget` is NULL | Recheck the trigger condition in Step 3 |
+| Outbox row exists but is never sent | `superseded_by` is set: a higher threshold was crossed in the same write | Expected (Step 8). Only the highest threshold is sent |
+| Thresholds still `{50}` after re-running `001` | Existing settings rows are never overwritten | `UPDATE budget_alerts.settings SET thresholds = '{50,75,90}';` |
 | Lambda log shows `"no recipient"` | Key's user has no email and `cc_emails` is empty | Set `user_email` or `cc_emails` |
 
 ### Clean up Part 2
@@ -579,6 +698,7 @@ Nothing on the database side changes.
 
 - How to detect a **threshold crossing** inside PostgreSQL with a row trigger, without slowing down or risking the application's writes.
 - The **transactional outbox** pattern, with dedup by a `UNIQUE` constraint instead of a cache.
+- Handling **multiple thresholds**: one alert per threshold per period, and only the highest when a single write crosses several.
 - How RDS calls AWS: the `aws_lambda` extension, an IAM role associated with feature `Lambda`, and a network path.
 - How to schedule in-database work with **pg_cron**, and how to make it safe to overlap with `FOR UPDATE SKIP LOCKED`.
 - How Lambda **async invocation** handles retries and dead-lettering.

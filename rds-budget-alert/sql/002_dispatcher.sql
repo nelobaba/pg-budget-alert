@@ -40,7 +40,7 @@ BEGIN
 
   FOR r IN
     SELECT * FROM budget_alerts.outbox
-    WHERE dispatched_at IS NULL AND attempts < s.max_attempts
+    WHERE dispatched_at IS NULL AND superseded_by IS NULL AND attempts < s.max_attempts
     ORDER BY id
     LIMIT batch_size
     FOR UPDATE SKIP LOCKED

@@ -10,7 +10,7 @@ CREATE SCHEMA IF NOT EXISTS budget_alerts;
 -- Single-row settings table.
 CREATE TABLE IF NOT EXISTS budget_alerts.settings (
   id           boolean PRIMARY KEY DEFAULT true CHECK (id),
-  thresholds   int[]   NOT NULL DEFAULT '{50}',   -- percentages of max_budget
+  thresholds   int[]   NOT NULL DEFAULT '{50,75,90}',  -- percentages of max_budget
   lambda_arn   text,                              -- set by 002_dispatcher.sql
   max_attempts int     NOT NULL DEFAULT 10        -- dispatch attempts before giving up
 );
@@ -30,12 +30,19 @@ CREATE TABLE IF NOT EXISTS budget_alerts.outbox (
   dispatched_at timestamptz,
   attempts      int              NOT NULL DEFAULT 0,
   last_error    text,
+  -- Set when one write crosses several thresholds: only the highest is sent, and
+  -- the lower ones are kept (so they never fire later) but never dispatched.
+  superseded_by int,
   -- One alert per key, per threshold, per budget period.
   CONSTRAINT outbox_once_per_period UNIQUE (token, threshold_pct, period_key)
 );
 
-CREATE INDEX IF NOT EXISTS outbox_pending
-  ON budget_alerts.outbox (id) WHERE dispatched_at IS NULL;
+-- Upgrade path for outboxes created before superseded_by existed.
+ALTER TABLE budget_alerts.outbox ADD COLUMN IF NOT EXISTS superseded_by int;
+
+DROP INDEX IF EXISTS budget_alerts.outbox_pending;
+CREATE INDEX outbox_pending
+  ON budget_alerts.outbox (id) WHERE dispatched_at IS NULL AND superseded_by IS NULL;
 
 -- SECURITY DEFINER: runs as the owner of this function, so LiteLLM's DB user
 -- needs no privileges on the budget_alerts schema.
@@ -48,6 +55,7 @@ AS $$
 DECLARE
   v_thresholds int[];
   v_pct        int;
+  v_top        int;   -- highest threshold crossed by this write
   v_limit      double precision;
   v_email      text;
 BEGIN
@@ -55,7 +63,9 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  SELECT thresholds INTO v_thresholds FROM budget_alerts.settings;
+  -- Highest first, so the first crossing found is the one that gets sent.
+  SELECT array_agg(t ORDER BY t DESC) INTO v_thresholds
+  FROM budget_alerts.settings, unnest(thresholds) AS t;
 
   FOREACH v_pct IN ARRAY v_thresholds LOOP
     v_limit := NEW.max_budget * v_pct / 100.0;
@@ -72,11 +82,14 @@ BEGIN
       END IF;
 
       INSERT INTO budget_alerts.outbox
-        (token, key_alias, user_id, user_email, threshold_pct, spend, max_budget, period_key)
+        (token, key_alias, user_id, user_email, threshold_pct, spend, max_budget, period_key,
+         superseded_by)
       VALUES
         (NEW.token, NEW.key_alias, NEW.user_id, v_email, v_pct, NEW.spend, NEW.max_budget,
-         COALESCE(NEW.budget_reset_at::text, 'none'))
+         COALESCE(NEW.budget_reset_at::text, 'none'), v_top)
       ON CONFLICT ON CONSTRAINT outbox_once_per_period DO NOTHING;
+
+      v_top := COALESCE(v_top, v_pct);
     END IF;
   END LOOP;
 
