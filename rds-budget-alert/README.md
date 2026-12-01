@@ -125,7 +125,7 @@ Lambda environment variable (set via Terraform): `CC_EMAILS` (comma-separated).
 
 ```bash
 (cd lambda && npm ci && npm test)
-PG_BIN=/opt/homebrew/opt/postgresql@16/bin ./test/sql/run.sh
+./test/sql/run.sh          # auto-detects a local PostgreSQL server; override with PG_BIN=/path/to/bin
 ```
 
 `test/sql/run.sh` starts a throwaway PostgreSQL, creates the LiteLLM tables the trigger uses, and replaces `aws_lambda` with a stub that records invocations. It then runs 13 scenarios: default thresholds, crossing, dedup, dispatch, stepping through 75/90, budget reset, no budget, `max_budget` change, Lambda outage and retry, a multi-threshold jump that sends one alert per threshold, custom thresholds, and a trigger failure that must not block the write.

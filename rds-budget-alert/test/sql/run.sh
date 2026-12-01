@@ -6,7 +6,23 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-PG_BIN="${PG_BIN:-$(dirname "$(command -v pg_ctl)")}"
+
+# initdb needs the server binary (`postgres`) in the same directory. Homebrew's
+# libpq puts a client-only initdb on PATH, so look for a full server install.
+find_pg_bin() {
+  local dir
+  if command -v postgres >/dev/null; then dirname "$(command -v postgres)"; return; fi
+  for dir in /opt/homebrew/opt/postgresql@*/bin /usr/local/opt/postgresql@*/bin \
+             /usr/lib/postgresql/*/bin /Applications/Postgres.app/Contents/Versions/latest/bin; do
+    [[ -x "$dir/postgres" && -x "$dir/initdb" ]] && { echo "$dir"; return; }
+  done
+}
+PG_BIN="${PG_BIN:-$(find_pg_bin)}"
+if [[ -z "$PG_BIN" || ! -x "$PG_BIN/postgres" ]]; then
+  echo "No PostgreSQL server found (need postgres + initdb in one directory)." >&2
+  echo "Install one (e.g. brew install postgresql@16) or set PG_BIN=/path/to/postgres/bin." >&2
+  exit 1
+fi
 PORT="${PGTEST_PORT:-55432}"
 DATA="$(mktemp -d)"
 SOCK="$(mktemp -d)"

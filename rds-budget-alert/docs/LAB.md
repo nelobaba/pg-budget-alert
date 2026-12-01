@@ -423,8 +423,10 @@ psql -c "SELECT budget_alerts.dispatch();"     # → 1
 All of the above, plus edge cases, as one script against a throwaway database:
 
 ```bash
-./test/sql/run.sh      # needs initdb/pg_ctl on PATH, or PG_BIN=/path/to/postgres/bin
+./test/sql/run.sh
 ```
+
+The script needs a local PostgreSQL **server** install, not just the client tools. It finds Homebrew's `postgresql@*`, Linux `/usr/lib/postgresql/*` and Postgres.app automatically. If it reports `No PostgreSQL server found`, or `initdb` complains that `program "postgres" is needed`, you only have the client (e.g. Homebrew's `libpq`). Install a server (`brew install postgresql@16`) or point the script at one with `PG_BIN=/path/to/postgres/bin ./test/sql/run.sh`.
 
 It runs 13 scenarios and should end with `ALL SQL TESTS PASSED`.
 
