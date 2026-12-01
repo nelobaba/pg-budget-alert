@@ -4,7 +4,7 @@ Alerts a LiteLLM virtual-key owner when the key's spend reaches **50%, 75% and 9
 
 > **Current status: log-only.** The Lambda renders the alert email and writes it to CloudWatch Logs; it does not call SES yet. To switch to real email, see [`docs/LAB.md` Part 3](docs/LAB.md#part-3-next-step-send-real-email-with-ses).
 
-**Hands-on lab:** [`docs/LAB.md`](docs/LAB.md). Architecture (AWS diagram, flow, failure modes): [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Design rationale: [`../litellm-50pct-budget-email-alerts.md`](../litellm-50pct-budget-email-alerts.md), Part B.
+**Start here:** [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) (big picture + summarized steps). **Hands-on lab:** [`docs/LAB.md`](docs/LAB.md). Architecture (AWS diagram, flow, failure modes): [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Design rationale: [`../litellm-50pct-budget-email-alerts.md`](../litellm-50pct-budget-email-alerts.md), Part B.
 
 ![Architecture](docs/architecture.png)
 
@@ -27,7 +27,7 @@ LiteLLM proxy ──UPDATE spend──▶ "LiteLLM_VerificationToken"
 
 | Path | What |
 |---|---|
-| `docs/` | Architecture doc and AWS diagram (`architecture.drawio` is editable; `architecture.png` is the render) |
+| `docs/` | Blueprint, hands-on lab, architecture doc, and AWS diagram (`architecture.drawio` is editable; `architecture.png` is the render) |
 | `sql/000_extensions.sql` | `aws_lambda` extension (RDS only) |
 | `sql/001_outbox_and_trigger.sql` | `budget_alerts` schema, settings, outbox, and the trigger on `LiteLLM_VerificationToken` |
 | `sql/002_dispatcher.sql` | `budget_alerts.dispatch()`: sends pending rows to Lambda asynchronously |

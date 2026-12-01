@@ -520,9 +520,15 @@ aws rds create-db-subnet-group --db-subnet-group-name $LAB-subnets \
 echo "VPC=$VPC_ID IGW=$IGW_ID RT=$RT_ID SUBNETS=$SUBNET1,$SUBNET2"
 aws ec2 describe-route-tables --route-table-ids $RT_ID \
   --query 'RouteTables[0].Routes[?DestinationCidrBlock==`0.0.0.0/0`].GatewayId' --output text
+aws ec2 describe-vpc-attribute --vpc-id $VPC_ID --attribute enableDnsHostnames \
+  --query 'EnableDnsHostnames.Value' --output text
 ```
 
-All six IDs are set (none says `None`), the route prints your `igw-…` ID, and `create-db-subnet-group` printed `Complete`.
+Check four things:
+- All six IDs are set (none says `None`).
+- The route prints your `igw-…` ID.
+- DNS hostnames prints `True`. If it prints `False`, re-run the `modify-vpc-attribute` line. Without DNS hostnames, RDS can't give the instance a public endpoint.
+- `create-db-subnet-group` printed `Complete`.
 
 > These IDs live only in your current shell. If you open a new terminal, re-export them. Look them up with `aws ec2 describe-vpcs --filters Name=tag:Name,Values=$LAB-vpc` and the equivalent calls for the other resources.
 
@@ -714,6 +720,7 @@ Send requests with that key until `/key/info` shows spend ≥ $0.01. About 10 s 
 | `VPC_ID` is `None` / `Invalid id: "None"` | No default VPC (common in Control Tower accounts) | Build the lab VPC in Step 15a |
 | `zsh: no matches found: ResourceType=…` | Unquoted `--tag-specifications` | Wrap the value in double quotes, as in Step 15a |
 | `DBSubnetGroupDoesNotCoverEnoughAZs` | Subnet group needs two AZs | Create both subnets in Step 15a |
+| `create-db-instance` fails with a DNS or public-access error, or the endpoint doesn't resolve | VPC DNS hostnames is off | `aws ec2 modify-vpc-attribute --vpc-id $VPC_ID --enable-dns-hostnames`, then the network check |
 | `psql` times out connecting to RDS | No route to the internet, or your IP changed | Run the network check in Step 15a. Re-run the `authorize-security-group-ingress` command with the new `MY_IP` |
 | `invoke` hangs or `could not connect` | No route from RDS to Lambda | The lab uses a public instance with default SG egress. For a private instance: add a NAT gateway, or a Lambda VPC endpoint plus `rds.custom_dns_resolution=1` and a reboot |
 | `AccessDeniedException` / `not authorized to perform: lambda:InvokeFunction` | Role not associated, or wrong ARN | Checkpoint 9. `LAMBDA_ARN` must match the function in the role policy |
