@@ -30,19 +30,29 @@ CREATE TABLE IF NOT EXISTS budget_alerts.outbox (
   dispatched_at timestamptz,
   attempts      int              NOT NULL DEFAULT 0,
   last_error    text,
-  -- Set when one write crosses several thresholds: only the highest is sent, and
-  -- the lower ones are kept (so they never fire later) but never dispatched.
-  superseded_by int,
   -- One alert per key, per threshold, per budget period.
+  -- A write that crosses several thresholds at once produces one row for each.
   CONSTRAINT outbox_once_per_period UNIQUE (token, threshold_pct, period_key)
 );
 
--- Upgrade path for outboxes created before superseded_by existed.
-ALTER TABLE budget_alerts.outbox ADD COLUMN IF NOT EXISTS superseded_by int;
+-- Upgrade path from the earlier "highest threshold only" version, which kept
+-- lower thresholds as superseded_by rows that were never meant to be sent.
+-- Close them out before dropping the column so they don't suddenly dispatch.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'budget_alerts' AND table_name = 'outbox'
+               AND column_name = 'superseded_by') THEN
+    UPDATE budget_alerts.outbox
+    SET dispatched_at = now(), last_error = 'superseded (not sent)'
+    WHERE superseded_by IS NOT NULL AND dispatched_at IS NULL;
+    ALTER TABLE budget_alerts.outbox DROP COLUMN superseded_by;
+  END IF;
+END $$;
 
 DROP INDEX IF EXISTS budget_alerts.outbox_pending;
 CREATE INDEX outbox_pending
-  ON budget_alerts.outbox (id) WHERE dispatched_at IS NULL AND superseded_by IS NULL;
+  ON budget_alerts.outbox (id) WHERE dispatched_at IS NULL;
 
 -- SECURITY DEFINER: runs as the owner of this function, so LiteLLM's DB user
 -- needs no privileges on the budget_alerts schema.
@@ -55,7 +65,6 @@ AS $$
 DECLARE
   v_thresholds int[];
   v_pct        int;
-  v_top        int;   -- highest threshold crossed by this write
   v_limit      double precision;
   v_email      text;
 BEGIN
@@ -63,8 +72,8 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- Highest first, so the first crossing found is the one that gets sent.
-  SELECT array_agg(t ORDER BY t DESC) INTO v_thresholds
+  -- Lowest first, so a multi-threshold jump queues (and sends) 50 → 75 → 90 in order.
+  SELECT array_agg(t ORDER BY t) INTO v_thresholds
   FROM budget_alerts.settings, unnest(thresholds) AS t;
 
   FOREACH v_pct IN ARRAY v_thresholds LOOP
@@ -82,14 +91,11 @@ BEGIN
       END IF;
 
       INSERT INTO budget_alerts.outbox
-        (token, key_alias, user_id, user_email, threshold_pct, spend, max_budget, period_key,
-         superseded_by)
+        (token, key_alias, user_id, user_email, threshold_pct, spend, max_budget, period_key)
       VALUES
         (NEW.token, NEW.key_alias, NEW.user_id, v_email, v_pct, NEW.spend, NEW.max_budget,
-         COALESCE(NEW.budget_reset_at::text, 'none'), v_top)
+         COALESCE(NEW.budget_reset_at::text, 'none'))
       ON CONFLICT ON CONSTRAINT outbox_once_per_period DO NOTHING;
-
-      v_top := COALESCE(v_top, v_pct);
     END IF;
   END LOOP;
 

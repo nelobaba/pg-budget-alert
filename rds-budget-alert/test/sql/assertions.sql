@@ -29,7 +29,6 @@ DO $$ DECLARE r budget_alerts.outbox; BEGIN
   SELECT * INTO r FROM budget_alerts.outbox;
   ASSERT r.user_email = 'alice@example.com', 'owner email not resolved';
   ASSERT r.threshold_pct = 50 AND r.spend = 50 AND r.max_budget = 100, 'wrong alert values';
-  ASSERT r.superseded_by IS NULL, 'single crossing must not be superseded';
   ASSERT r.period_key = '2026-12-01 00:00:00', format('unexpected period_key %s', r.period_key);
 END $$;
 
@@ -59,7 +58,7 @@ UPDATE public."LiteLLM_VerificationToken" SET spend = 76 WHERE token = 'hash-ali
 UPDATE public."LiteLLM_VerificationToken" SET spend = 91 WHERE token = 'hash-alice';
 DO $$ BEGIN
   ASSERT (SELECT array_agg(threshold_pct ORDER BY threshold_pct) FROM budget_alerts.outbox
-          WHERE token = 'hash-alice' AND superseded_by IS NULL) = '{50,75,90}', 'expected 50, 75, 90 alerts';
+          WHERE token = 'hash-alice') = '{50,75,90}', 'expected 50, 75, 90 alerts';
   ASSERT budget_alerts.dispatch() = 2, 'expected the 75 and 90 alerts to dispatch';
   ASSERT (SELECT array_agg((payload->>'threshold_pct')::int ORDER BY id) FROM aws_lambda.invocations)
          = '{50,75,90}', 'unexpected invocation order';
@@ -103,24 +102,23 @@ DO $$ BEGIN
   ASSERT NOT EXISTS (SELECT 1 FROM budget_alerts.outbox WHERE dispatched_at IS NULL), 'rows left pending';
 END $$;
 
-\echo '10. one write jumping past 50/75/90 -> only the 90% alert is sent'
+\echo '10. one write jumping past 50/75/90 -> one alert per threshold, sent in order'
 INSERT INTO public."LiteLLM_VerificationToken" (token, key_alias, user_id, max_budget)
 VALUES ('hash-jump', 'jump', 'alice', 10);
 UPDATE public."LiteLLM_VerificationToken" SET spend = 9.5 WHERE token = 'hash-jump';
 DO $$ DECLARE before bigint; BEGIN
-  ASSERT (SELECT array_agg(threshold_pct || ':' || coalesce(superseded_by::text, '-') ORDER BY threshold_pct)
-          FROM budget_alerts.outbox WHERE token = 'hash-jump') = '{50:90,75:90,90:-}',
-         'expected 50 and 75 superseded by 90';
+  ASSERT (SELECT array_agg(threshold_pct ORDER BY id) FROM budget_alerts.outbox
+          WHERE token = 'hash-jump') = '{50,75,90}', 'expected rows for 50, 75 and 90';
   before := (SELECT max(id) FROM aws_lambda.invocations);
-  ASSERT budget_alerts.dispatch() = 1, 'only the highest threshold should dispatch';
-  ASSERT (SELECT (payload->>'threshold_pct')::int FROM aws_lambda.invocations WHERE id > before) = 90,
-         'dispatched the wrong threshold';
-  ASSERT budget_alerts.dispatch() = 0, 'superseded rows must never dispatch';
+  ASSERT budget_alerts.dispatch() = 3, 'all three thresholds should dispatch';
+  ASSERT (SELECT array_agg((payload->>'threshold_pct')::int ORDER BY id) FROM aws_lambda.invocations
+          WHERE id > before) = '{50,75,90}', 'dispatched in the wrong order';
+  ASSERT budget_alerts.dispatch() = 0, 'jump alerts sent twice';
 END $$;
 UPDATE public."LiteLLM_VerificationToken" SET spend = 9.9 WHERE token = 'hash-jump';
 DO $$ BEGIN
   ASSERT (SELECT count(*) FROM budget_alerts.outbox WHERE token = 'hash-jump') = 3,
-         'lower thresholds re-fired after being superseded';
+         'thresholds re-fired in the same period';
 END $$;
 
 \echo '11. thresholds are configurable'
