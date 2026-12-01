@@ -452,7 +452,10 @@ export AWS_REGION=us-east-2
 export LAB=budget-lab
 export DB_ID=$LAB-db
 export DB_PASSWORD='Lab-ChangeMe-2026'          # lab only
-export MY_IP="$(curl -s https://checkip.amazonaws.com)/32"
+# The IP your *PostgreSQL* traffic leaves from. Corporate networks often send
+# different ports out through different public IPs, so don't use an HTTPS IP check.
+export MY_IP="$(curl -4 -s http://portquiz.net:5432/ | grep -o 'Your IP: [0-9.]*' | awk '{print $3}')/32"
+echo $MY_IP          # must be an x.x.x.x/32 address; if it's just "/32", see Troubleshooting
 ```
 
 ### Step 14: Create a parameter group with pg_cron
@@ -721,7 +724,8 @@ Send requests with that key until `/key/info` shows spend ≥ $0.01. About 10 s 
 | `zsh: no matches found: ResourceType=…` | Unquoted `--tag-specifications` | Wrap the value in double quotes, as in Step 15a |
 | `DBSubnetGroupDoesNotCoverEnoughAZs` | Subnet group needs two AZs | Create both subnets in Step 15a |
 | `create-db-instance` fails with a DNS or public-access error, or the endpoint doesn't resolve | VPC DNS hostnames is off | `aws ec2 modify-vpc-attribute --vpc-id $VPC_ID --enable-dns-hostnames`, then the network check |
-| `psql` times out connecting to RDS | No route to the internet, or your IP changed | Run the network check in Step 15a. Re-run the `authorize-security-group-ingress` command with the new `MY_IP` |
+| `psql` times out connecting to RDS (`timeout expired`) | The security group allows a different IP than the one your port-5432 traffic uses. This is common on corporate networks, where HTTPS and other ports leave through different public IPs. Also possible: no internet route, or your IP changed | Compare `curl -4 -s https://checkip.amazonaws.com` with the `portquiz.net:5432` command in Step 13. Allow the port-5432 IP: `aws ec2 authorize-security-group-ingress --group-id $SG_ID --protocol tcp --port 5432 --cidr <ip>/32`. Then run the network check in Step 15a |
+| `MY_IP` is just `/32` | `portquiz.net` unreachable, or the page format changed | Ask your network team for the egress IP used for TCP 5432, or temporarily use `curl -4 -s https://checkip.amazonaws.com` and check that `psql` connects |
 | `invoke` hangs or `could not connect` | No route from RDS to Lambda | The lab uses a public instance with default SG egress. For a private instance: add a NAT gateway, or a Lambda VPC endpoint plus `rds.custom_dns_resolution=1` and a reboot |
 | `AccessDeniedException` / `not authorized to perform: lambda:InvokeFunction` | Role not associated, or wrong ARN | Checkpoint 9. `LAMBDA_ARN` must match the function in the role policy |
 | `function aws_lambda.invoke … does not exist` | Extension not installed in **this** database | `CREATE EXTENSION aws_lambda CASCADE;` in `litellm` |
