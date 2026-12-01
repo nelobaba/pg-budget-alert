@@ -1,0 +1,7 @@
+lambda/node_modules/
+lambda/build/
+infra/.terraform/
+infra/.build/
+infra/*.tfstate*
+infra/terraform.tfvars
+local/.env

@@ -1,0 +1,34 @@
+# Part 1: LiteLLM + Postgres + a webhook echo server, all on your laptop.
+# Part 2 points WEBHOOK_URL at API Gateway instead (see local/.env).
+name: budget-native-lab
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm
+      POSTGRES_DB: litellm
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 2s
+      retries: 30
+
+  litellm:
+    image: ${LITELLM_IMAGE:-ghcr.io/berriai/litellm:main-stable}
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports: ["4000:4000"]
+    volumes: ["./config.yaml:/app/config.yaml:ro"]
+    environment:
+      DATABASE_URL: postgresql://litellm:litellm@db:5432/litellm
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-lab-master}
+      LITELLM_SALT_KEY: sk-lab-salt-do-not-change
+      WEBHOOK_URL: ${WEBHOOK_URL:-http://webhook-echo:8080/hooks/local}
+    depends_on:
+      db: { condition: service_healthy }
+
+  webhook-echo:
+    image: node:22-alpine
+    command: ["node", "/app/webhook-echo.mjs"]
+    ports: ["8080:8080"]
+    volumes: ["./webhook-echo.mjs:/app/webhook-echo.mjs:ro"]

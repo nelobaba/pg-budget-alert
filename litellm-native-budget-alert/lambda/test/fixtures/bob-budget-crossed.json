@@ -1,0 +1,20 @@
+{
+  "spend": 1.0079999999999543,
+  "max_budget": 1,
+  "soft_budget": null,
+  "token": "112a3ce7fa75e982d85814753538841ad913ec5d45e3ff8c408871cfa9cea612",
+  "customer_id": null,
+  "user_id": "bob",
+  "team_id": null,
+  "team_alias": null,
+  "organization_id": null,
+  "user_email": "bob@example.com",
+  "key_alias": "bob-nosoft",
+  "projected_exceeded_date": null,
+  "projected_spend": null,
+  "event_group": "key",
+  "alert_emails": null,
+  "max_budget_alert_emails": null,
+  "event": "budget_crossed",
+  "event_message": "Key Budget: Budget Crossed\n Total Budget:`1.0`"
+}

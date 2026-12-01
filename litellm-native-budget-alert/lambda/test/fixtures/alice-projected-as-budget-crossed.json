@@ -1,0 +1,20 @@
+{
+  "spend": 0.5880000000000001,
+  "max_budget": 0.5,
+  "soft_budget": null,
+  "token": "8ed5168c3d836bb9e0014124107e01e8a56d39fc60e1b5c9a11e533cf59f7a7c",
+  "customer_id": null,
+  "user_id": "alice",
+  "team_id": null,
+  "team_alias": null,
+  "organization_id": null,
+  "user_email": null,
+  "key_alias": "alice-dev",
+  "projected_exceeded_date": "2026-12-01",
+  "projected_spend": 18.228,
+  "event_group": "key",
+  "alert_emails": null,
+  "max_budget_alert_emails": null,
+  "event": "budget_crossed",
+  "event_message": "Key Budget: Projected Limit ExceededBudget Crossed\n Total Budget:`0.5`"
+}
