@@ -101,8 +101,8 @@ FROM budget_alerts.outbox ORDER BY id DESC LIMIT 5;
 
 ```sql
 -- Thresholds (percent of max_budget). Default: '{50,75,90}'.
--- Each threshold alerts once per budget period. If one spend write crosses several,
--- only the highest is sent; the lower rows are kept with superseded_by set.
+-- Each threshold alerts once per budget period, including when one spend write
+-- crosses several (they are sent in order, lowest first).
 UPDATE budget_alerts.settings SET thresholds = '{50,75,90}';
 
 -- Give up on a row after N failed dispatch attempts (default 10).
@@ -115,8 +115,8 @@ Lambda environment variable (set via Terraform): `CC_EMAILS` (comma-separated).
 
 | Check | Query / signal |
 |---|---|
-| Backlog | `SELECT count(*) FROM budget_alerts.outbox WHERE dispatched_at IS NULL AND superseded_by IS NULL AND created_at < now() - interval '5 min'` should be 0 |
-| Gave up | `SELECT * FROM budget_alerts.outbox WHERE dispatched_at IS NULL AND superseded_by IS NULL AND attempts >= (SELECT max_attempts FROM budget_alerts.settings)` |
+| Backlog | `SELECT count(*) FROM budget_alerts.outbox WHERE dispatched_at IS NULL AND created_at < now() - interval '5 min'` should be 0 |
+| Gave up | `SELECT * FROM budget_alerts.outbox WHERE dispatched_at IS NULL AND attempts >= (SELECT max_attempts FROM budget_alerts.settings)` |
 | Scheduler | `SELECT * FROM cron.job_run_details ORDER BY start_time DESC LIMIT 20` |
 | Lambda failures | CloudWatch alarms `budget-alert-mailer-errors` and `budget-alert-mailer-dlq-not-empty` |
 | Resend a row | `UPDATE budget_alerts.outbox SET dispatched_at = NULL, attempts = 0 WHERE id = ...` |
@@ -128,7 +128,7 @@ Lambda environment variable (set via Terraform): `CC_EMAILS` (comma-separated).
 PG_BIN=/opt/homebrew/opt/postgresql@16/bin ./test/sql/run.sh
 ```
 
-`test/sql/run.sh` starts a throwaway PostgreSQL, creates the LiteLLM tables the trigger uses, and replaces `aws_lambda` with a stub that records invocations. It then runs 13 scenarios: default thresholds, crossing, dedup, dispatch, stepping through 75/90, budget reset, no budget, `max_budget` change, Lambda outage and retry, a multi-threshold jump that sends only the highest, custom thresholds, and a trigger failure that must not block the write.
+`test/sql/run.sh` starts a throwaway PostgreSQL, creates the LiteLLM tables the trigger uses, and replaces `aws_lambda` with a stub that records invocations. It then runs 13 scenarios: default thresholds, crossing, dedup, dispatch, stepping through 75/90, budget reset, no budget, `max_budget` change, Lambda outage and retry, a multi-threshold jump that sends one alert per threshold, custom thresholds, and a trigger failure that must not block the write.
 
 ## Limitations
 

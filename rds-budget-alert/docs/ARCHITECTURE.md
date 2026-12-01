@@ -8,7 +8,7 @@ Diagram source: [`architecture.drawio`](architecture.drawio) (editable in draw.i
 
 ## 1. What it does
 
-When a LiteLLM virtual key's `spend` reaches **50%, 75% or 90% of its `max_budget`**, the key owner gets **one** email per threshold for that budget period. If a single spend write jumps past several thresholds, only the highest is sent. Thresholds are configurable in `budget_alerts.settings`. Detection happens in the LiteLLM database itself, which is Amazon RDS for PostgreSQL. Nothing polls LiteLLM, and LiteLLM's code and configuration stay unchanged.
+When a LiteLLM virtual key's `spend` reaches **50%, 75% or 90% of its `max_budget`**, the key owner gets **one** email per threshold for that budget period. If a single spend write jumps past several thresholds, each one is alerted, lowest first. Thresholds are configurable in `budget_alerts.settings`. Detection happens in the LiteLLM database itself, which is Amazon RDS for PostgreSQL. Nothing polls LiteLLM, and LiteLLM's code and configuration stay unchanged.
 
 ## 2. Components
 
@@ -16,7 +16,7 @@ When a LiteLLM virtual key's `spend` reaches **50%, 75% or 90% of its `max_budge
 |---|---|---|---|---|
 | 1 | LiteLLM Proxy *(existing)* | ECS / EKS / EC2 | Serves LLM traffic, tracks spend per key, batch-writes spend to the DB about every 10 s (`PROXY_BATCH_WRITE_AT`) | n/a |
 | 2 | LiteLLM database *(existing)* | **Amazon RDS for PostgreSQL** | Source of truth for `spend`, `max_budget`, `budget_reset_at` | n/a |
-| 3 | Spend trigger | PL/pgSQL row trigger on `"LiteLLM_VerificationToken"` | Detects threshold crossings (highest first) and writes outbox rows. Makes no AWS calls | `sql/001_outbox_and_trigger.sql` |
+| 3 | Spend trigger | PL/pgSQL row trigger on `"LiteLLM_VerificationToken"` | Detects threshold crossings and writes one outbox row per threshold crossed. Makes no AWS calls | `sql/001_outbox_and_trigger.sql` |
 | 4 | Outbox | Table `budget_alerts.outbox` | Durable queue of alerts. `UNIQUE (key, threshold, period)` enforces once per budget period | `sql/001_outbox_and_trigger.sql` |
 | 5 | Dispatcher | **pg_cron** job → `budget_alerts.dispatch()` | Every 30 s, sends pending rows to Lambda and records success or failure | `sql/002_dispatcher.sql`, `sql/003_schedule.sql` |
 | 6 | RDS → Lambda bridge | `aws_lambda` extension + IAM role (feature `Lambda`) | Lets the DB invoke Lambda asynchronously (`InvocationType=Event`) | `sql/000_extensions.sql`, `infra/main.tf` |
@@ -45,7 +45,7 @@ sequenceDiagram
     LL->>DB: UPDATE spend (batched, ~10 s)
     DB->>T: AFTER UPDATE OF spend, max_budget
     alt spend just crossed 50 / 75 / 90% × max_budget
-        T->>O: INSERT highest crossed + lower ones as superseded (ON CONFLICT DO NOTHING)
+        T->>O: INSERT one row per threshold crossed (ON CONFLICT DO NOTHING)
     end
     Note over DB,O: same transaction as LiteLLM's write. No network calls.
     loop every 30 s
@@ -62,7 +62,7 @@ The numbers match the ①–⑨ labels in the diagram:
 1. **Request.** An app calls the LLM through LiteLLM with its virtual key.
 2. **Spend write.** LiteLLM flushes accumulated spend with an `UPDATE` on `"LiteLLM_VerificationToken"`.
 3. **Trigger.** The row trigger fires when `spend` or `max_budget` changes.
-4. **Detect and record.** The trigger checks the thresholds from highest to lowest. For each one the key has just crossed (or that `max_budget` changed and spend is already above), it inserts an outbox row. The highest is the alert to send. Lower thresholds crossed in the same write are stored with `superseded_by` set, so they're never sent and can't fire later. It looks up the owner's email in `"LiteLLM_UserTable"` at the same time.
+4. **Detect and record.** The trigger checks each threshold, lowest first. For each one the key has just crossed (or that `max_budget` changed and spend is already above), it inserts one outbox row. A write that jumps past 50, 75 and 90 inserts three rows. It looks up the owner's email in `"LiteLLM_UserTable"` at the same time.
 5. **Dispatch.** pg_cron runs `budget_alerts.dispatch()`, which locks up to 100 pending rows with `SKIP LOCKED`, so overlapping runs never double-send.
 6. **Invoke.** Each row is sent to Lambda with `aws_lambda.invoke(..., 'Event')`, using the RDS instance's IAM role, over the Lambda VPC endpoint. A 202 response marks the row dispatched.
 7. **Send.** The Lambda builds a plain-text and HTML email and calls `ses:SendEmail`.
@@ -91,7 +91,7 @@ Built by `budget_alerts.payload()`. The key hash is deliberately **not** include
 | Decision | Reason |
 |---|---|
 | **Outbox instead of calling Lambda from the trigger** | The trigger runs inside LiteLLM's spend transaction. A network call there would slow every spend write, and if Lambda were unreachable it would make LiteLLM's write **fail**. An outbox insert is local, cheap and atomic with the spend change. |
-| **Highest threshold only on a multi-threshold jump** | LiteLLM batches spend writes, so one write can move a key from 40% to 95%. Sending only "90%" avoids three emails in the same minute. Storing the lower rows as superseded keeps the dedup state complete. |
+| **One alert per threshold, even on a jump** | LiteLLM batches spend writes, so one write can move a key from 40% to 95%. Each threshold is still alerted, so every level has an audit record and its own email. They're queued lowest first, so they arrive in order. |
 | **Dedup with a DB `UNIQUE` constraint** | Exactly one row per key, threshold and budget period, with no cache or external state store. When LiteLLM resets a budget (`spend = 0`, new `budget_reset_at`), a new period begins, so the key alerts again automatically. |
 | **Trigger errors are swallowed as `WARNING`** | Alerting must never break billing and spend tracking. |
 | **Async invoke (`Event`)** | The dispatcher only waits for Lambda to accept the event (202), not for SES. Lambda handles retries and the DLQ. |
