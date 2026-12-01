@@ -442,12 +442,13 @@ docker rm -f budget-lab
 
 Now replace the stub with the real `aws_lambda` extension, and let **pg_cron** run the dispatcher.
 
-> ⚠️ **Use a sandbox account.** This part creates a small, publicly reachable RDS instance (locked to your IP), a Lambda function, and IAM roles. The cost is about $0.02 per hour while it runs, so do the cleanup at the end. Don't run it against a production LiteLLM database until you've completed the lab.
+> ⚠️ **Use a sandbox account.** This part creates a small VPC, a publicly reachable RDS instance (locked to your IP), a Lambda function, and IAM roles. The cost is about $0.02 per hour while it runs, so do the cleanup at the end. Don't run it against a production LiteLLM database until you've completed the lab.
 
 ### Step 13: Set lab variables
 
 ```bash
-export AWS_REGION=us-east-1
+export AWS_PROFILE=sandbox-lab                  # your sandbox account's CLI profile
+export AWS_REGION=us-east-2
 export LAB=budget-lab
 export DB_ID=$LAB-db
 export DB_PASSWORD='Lab-ChangeMe-2026'          # lab only
@@ -471,11 +472,63 @@ aws rds modify-db-parameter-group \
 
 > In production you'd also set `rds.custom_dns_resolution = 1` if a private instance reaches Lambda through a VPC endpoint. This lab uses a public instance, which reaches Lambda over its security group's default allow-all egress (443).
 
-### Step 15: Create the RDS instance
+### Step 15: Create the lab network and the RDS instance
+
+#### 15a. A lab VPC with public subnets
+
+The lab needs a **public** subnet: your laptop connects to RDS over the internet, and RDS reaches the Lambda API through it. Accounts managed by Control Tower usually have **no default VPC**, and their Control Tower VPC is private-only. So this step builds a small, dedicated VPC, which you delete at cleanup.
+
+> Keep the double quotes around every `--tag-specifications` value. zsh treats unquoted `[...]` as a filename pattern and fails with `no matches found`.
 
 ```bash
-VPC_ID=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)
+VPC_ID=$(aws ec2 create-vpc --cidr-block 10.42.0.0/16 \
+  --tag-specifications "ResourceType=vpc,Tags=[{Key=Name,Value=$LAB-vpc}]" \
+  --query Vpc.VpcId --output text)
+aws ec2 modify-vpc-attribute --vpc-id $VPC_ID --enable-dns-hostnames   # public RDS endpoints need DNS hostnames
 
+IGW_ID=$(aws ec2 create-internet-gateway \
+  --tag-specifications "ResourceType=internet-gateway,Tags=[{Key=Name,Value=$LAB-igw}]" \
+  --query InternetGateway.InternetGatewayId --output text)
+aws ec2 attach-internet-gateway --vpc-id $VPC_ID --internet-gateway-id $IGW_ID
+
+RT_ID=$(aws ec2 create-route-table --vpc-id $VPC_ID \
+  --tag-specifications "ResourceType=route-table,Tags=[{Key=Name,Value=$LAB-public}]" \
+  --query RouteTable.RouteTableId --output text)
+aws ec2 create-route --route-table-id $RT_ID --destination-cidr-block 0.0.0.0/0 --gateway-id $IGW_ID
+
+# RDS requires a subnet group spanning at least two Availability Zones
+AZ1=$(aws ec2 describe-availability-zones --query 'AvailabilityZones[0].ZoneName' --output text)
+AZ2=$(aws ec2 describe-availability-zones --query 'AvailabilityZones[1].ZoneName' --output text)
+
+SUBNET1=$(aws ec2 create-subnet --vpc-id $VPC_ID --cidr-block 10.42.1.0/24 --availability-zone $AZ1 \
+  --tag-specifications "ResourceType=subnet,Tags=[{Key=Name,Value=$LAB-public-a}]" \
+  --query Subnet.SubnetId --output text)
+SUBNET2=$(aws ec2 create-subnet --vpc-id $VPC_ID --cidr-block 10.42.2.0/24 --availability-zone $AZ2 \
+  --tag-specifications "ResourceType=subnet,Tags=[{Key=Name,Value=$LAB-public-b}]" \
+  --query Subnet.SubnetId --output text)
+aws ec2 associate-route-table --route-table-id $RT_ID --subnet-id $SUBNET1 --query AssociationId --output text
+aws ec2 associate-route-table --route-table-id $RT_ID --subnet-id $SUBNET2 --query AssociationId --output text
+
+aws rds create-db-subnet-group --db-subnet-group-name $LAB-subnets \
+  --db-subnet-group-description "budget alert lab" \
+  --subnet-ids $SUBNET1 $SUBNET2 --query DBSubnetGroup.SubnetGroupStatus --output text
+```
+
+**✅ Network check:** confirm the network before creating the database.
+
+```bash
+echo "VPC=$VPC_ID IGW=$IGW_ID RT=$RT_ID SUBNETS=$SUBNET1,$SUBNET2"
+aws ec2 describe-route-tables --route-table-ids $RT_ID \
+  --query 'RouteTables[0].Routes[?DestinationCidrBlock==`0.0.0.0/0`].GatewayId' --output text
+```
+
+All six IDs are set (none says `None`), the route prints your `igw-…` ID, and `create-db-subnet-group` printed `Complete`.
+
+> These IDs live only in your current shell. If you open a new terminal, re-export them. Look them up with `aws ec2 describe-vpcs --filters Name=tag:Name,Values=$LAB-vpc` and the equivalent calls for the other resources.
+
+#### 15b. The security group and the RDS instance
+
+```bash
 SG_ID=$(aws ec2 create-security-group --group-name $LAB-rds \
   --description "budget alert lab RDS" --vpc-id $VPC_ID --query GroupId --output text)
 aws ec2 authorize-security-group-ingress --group-id $SG_ID --protocol tcp --port 5432 --cidr $MY_IP
@@ -490,6 +543,7 @@ aws rds create-db-instance \
   --master-username postgres --master-user-password "$DB_PASSWORD" \
   --db-name litellm \
   --db-parameter-group-name $LAB-pg16 \
+  --db-subnet-group-name $LAB-subnets \
   --vpc-security-group-ids $SG_ID \
   --publicly-accessible --no-multi-az --backup-retention-period 0
 
@@ -657,6 +711,10 @@ Send requests with that key until `/key/info` shows spend ≥ $0.01. About 10 s 
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
+| `VPC_ID` is `None` / `Invalid id: "None"` | No default VPC (common in Control Tower accounts) | Build the lab VPC in Step 15a |
+| `zsh: no matches found: ResourceType=…` | Unquoted `--tag-specifications` | Wrap the value in double quotes, as in Step 15a |
+| `DBSubnetGroupDoesNotCoverEnoughAZs` | Subnet group needs two AZs | Create both subnets in Step 15a |
+| `psql` times out connecting to RDS | No route to the internet, or your IP changed | Run the network check in Step 15a. Re-run the `authorize-security-group-ingress` command with the new `MY_IP` |
 | `invoke` hangs or `could not connect` | No route from RDS to Lambda | The lab uses a public instance with default SG egress. For a private instance: add a NAT gateway, or a Lambda VPC endpoint plus `rds.custom_dns_resolution=1` and a reboot |
 | `AccessDeniedException` / `not authorized to perform: lambda:InvokeFunction` | Role not associated, or wrong ARN | Checkpoint 9. `LAMBDA_ARN` must match the function in the role policy |
 | `function aws_lambda.invoke … does not exist` | Extension not installed in **this** database | `CREATE EXTENSION aws_lambda CASCADE;` in `litellm` |
@@ -674,7 +732,17 @@ terraform -chdir=infra destroy                      # Lambda, roles, DLQ, alarms
 aws rds delete-db-instance --db-instance-identifier $DB_ID --skip-final-snapshot
 aws rds wait db-instance-deleted --db-instance-identifier $DB_ID
 aws rds delete-db-parameter-group --db-parameter-group-name $LAB-pg16
+aws rds delete-db-subnet-group --db-subnet-group-name $LAB-subnets
+
+# RDS can take a few minutes to release its network interfaces after deletion.
+# If the next commands report DependencyViolation, wait a minute and retry.
 aws ec2 delete-security-group --group-id $SG_ID
+aws ec2 delete-subnet --subnet-id $SUBNET1
+aws ec2 delete-subnet --subnet-id $SUBNET2
+aws ec2 delete-route-table --route-table-id $RT_ID
+aws ec2 detach-internet-gateway --internet-gateway-id $IGW_ID --vpc-id $VPC_ID
+aws ec2 delete-internet-gateway --internet-gateway-id $IGW_ID
+aws ec2 delete-vpc --vpc-id $VPC_ID
 rm infra/terraform.tfvars
 ```
 
