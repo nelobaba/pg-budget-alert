@@ -35,6 +35,7 @@ LiteLLM proxy ──UPDATE spend──▶ "LiteLLM_VerificationToken"
 | `lambda/` | TypeScript mailer (log-only for now) and unit tests |
 | `infra/` | Terraform: Lambda, DLQ, alarms, RDS→Lambda IAM role, optional Lambda VPC endpoint |
 | `scripts/apply-sql.sh` | Applies `sql/` to RDS (idempotent) |
+| `scripts/destroy-lab.sh` | Deletes the lab's hand-made AWS resources (RDS instance, parameter/subnet groups, VPC) |
 | `test/sql/` | Local PostgreSQL test with stubbed `aws_lambda` |
 
 ## Prerequisites

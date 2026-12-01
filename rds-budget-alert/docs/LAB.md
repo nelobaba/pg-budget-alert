@@ -740,6 +740,12 @@ Send requests with that key until `/key/info` shows spend ≥ $0.01. About 10 s 
 
 ```bash
 terraform -chdir=infra destroy                      # Lambda, roles, DLQ, alarms, role association
+./scripts/destroy-lab.sh                            # everything from Steps 14–15
+```
+
+`destroy-lab.sh` finds the hand-made resources by name and tag (using `LAB`, `DB_ID`, `AWS_PROFILE`, and `AWS_REGION`), so it works from a new terminal where the IDs are no longer set. It lists what it found, asks for confirmation, and skips anything already gone. The equivalent manual commands are:
+
+```bash
 aws rds delete-db-instance --db-instance-identifier $DB_ID --skip-final-snapshot
 aws rds wait db-instance-deleted --db-instance-identifier $DB_ID
 aws rds delete-db-parameter-group --db-parameter-group-name $LAB-pg16
