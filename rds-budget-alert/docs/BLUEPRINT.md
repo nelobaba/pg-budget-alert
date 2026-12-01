@@ -49,7 +49,64 @@ For the detail behind each part:
 
 ---
 
-## 2. Build steps at a glance
+## 2. How an alert flows
+
+In one sentence:
+
+> When a spend write **crosses** a threshold, the trigger **inserts an outbox row in the same transaction**. Every 30 s, a pg_cron job runs `dispatch()`, which picks up **pending** rows and invokes the Lambda **asynchronously**, once per row. The Lambda builds the email for the key owner (plus any CC addresses). **Today it only logs that email to CloudWatch**; SES delivery comes in step 13.
+
+Four details make that sentence precise:
+
+| Detail | What it means |
+|---|---|
+| **"Crosses", not "exceeds"** | The trigger fires on the one write where spend moves from below a threshold to at or above it. Later writes while spend stays above do nothing, and the `UNIQUE` constraint blocks a second row for the same threshold in the same budget period. A budget reset starts a new period, so all thresholds can fire again |
+| **A row, written atomically** | The outbox row commits together with LiteLLM's spend update. If that transaction rolls back, the row disappears too, so no alert is lost or invented |
+| **Only pending rows are dispatched** | `dispatch()` takes up to 100 rows where `dispatched_at IS NULL`. It marks a row dispatched as soon as Lambda **accepts** the event (HTTP 202), without waiting for the email |
+| **The Lambda never reads the database** | Everything it needs, including the owner's email, is in the payload |
+
+### Failure handling: where SQS and CloudWatch come in
+
+Neither SQS nor CloudWatch is on the normal path. They exist for when something goes wrong. Failures can happen in two places, and each is caught by something different:
+
+| Where it fails | Example | What catches it |
+|---|---|---|
+| **① Before Lambda accepts the event** (RDS → Lambda) | No network route, IAM denied, Lambda throttled | **The outbox.** The row stays pending with `attempts` and `last_error`, and is retried every 30 s, up to `max_attempts` (10). SQS never sees it |
+| **② After Lambda accepts it** (inside the function) | Malformed payload; once SES is added, SES throttling or rejection | **Lambda's async retries, then SQS.** Lambda retries 2×. If it still fails, or the event is more than 1 h old, Lambda puts the event and its error in `budget-alert-mailer-dlq` |
+
+**SQS (the dead-letter queue):** holds alerts that failed *inside* the Lambda for 14 days, for someone to inspect and replay. Nothing reads from it automatically. With today's log-only Lambda, almost the only failure is a malformed payload, so the DLQ matters mainly once SES is added.
+
+**CloudWatch** has three jobs:
+
+| Role | Resource | What it does |
+|---|---|---|
+| **Logs** | Log group `/aws/lambda/budget-alert-mailer` | Collects every `console.log` from the Lambda. Today that log line *is* the "email" |
+| **Lambda error alarm** | `budget-alert-mailer-errors` | Fires when the function's `Errors` metric is above 0 |
+| **DLQ alarm** | `budget-alert-mailer-dlq-not-empty` | Fires when any message is sitting in the DLQ |
+
+**Two gaps to know about:**
+- **Alarms notify no one unless they have an SNS topic.** The topic comes from the Terraform variable `alarm_sns_topic_arn`. The lab doesn't set it, so in the sandbox the alarms only change state in the console. Point it at an SNS topic with an email subscription to get notified.
+- **CloudWatch can't see failure ①.** If RDS can't reach Lambda, rows pile up in the outbox, but no alarm fires, because Lambda was never invoked. Watch that backlog with the queries in step 12, or with `cron.job_run_details`. Trigger `WARNING`s go to the PostgreSQL log, which reaches CloudWatch only if RDS log export is enabled. A possible improvement: have `dispatch()` publish a pending-rows metric with an alarm on it.
+
+```
+spend crosses 75% ──▶ trigger INSERTs outbox row (same transaction as LiteLLM's write)
+                          │
+            every 30 s    ▼
+            pg_cron ─▶ dispatch() ─▶ aws_lambda.invoke('Event')
+                          │                │
+     ① invoke fails ◀─────┘                └──▶ 202 accepted → row marked dispatched
+       (network / IAM)                              │
+       row stays pending,                           ▼
+       retried next run                    Lambda runs ─▶ logs email ─▶ CloudWatch Logs
+       (no CloudWatch alarm)                        │
+                                     ② throws? retry ×2 ─▶ still failing ─▶ SQS DLQ
+                                                │                              │
+                                         Errors alarm                   DLQ-depth alarm
+                                                └──────────▶ SNS (if configured) ◀──┘
+```
+
+---
+
+## 3. Build steps at a glance
 
 | # | Step | Layer | Done by |
 |---|---|---|---|
@@ -71,7 +128,7 @@ Steps 5–10 are applied in one go by `scripts/apply-sql.sh`. Steps 3–4 come f
 
 ---
 
-## 3. Each step: what it does and why
+## 4. Each step: what it does and why
 
 ### Step 1: Network path from RDS to Lambda
 
@@ -91,13 +148,13 @@ Steps 5–10 are applied in one go by `scripts/apply-sql.sh`. Steps 3–4 come f
 ### Step 3: Mailer Lambda, dead-letter queue and alarms
 
 **What:** deploys `budget-alert-mailer` (Node.js 22). It validates the payload, picks the recipients (the owner, plus `CC_EMAILS`), renders the email and **logs it**. The function also gets:
-- an async-invoke config with 2 retries, then an SQS dead-letter queue
-- CloudWatch alarms on Lambda `Errors` and on DLQ depth
+- an async-invoke config: 2 retries, a maximum event age of 1 h, then an SQS dead-letter queue (kept for 14 days)
+- CloudWatch Logs, plus alarms on Lambda `Errors` and on DLQ depth. The alarms notify SNS only if `alarm_sns_topic_arn` is set
 
 **Why:**
 - Rendering and delivering the email is the only work that needs AWS APIs. Keeping it in Lambda keeps the database side pure SQL.
 - The payload already carries the owner's email, so the Lambda needs no database credentials and no LiteLLM admin key.
-- The DLQ and alarms make sure a failed alert is noticed rather than lost.
+- The DLQ and alarms make sure an alert that fails *inside* the Lambda is noticed rather than lost. Failures *before* Lambda accepts the event are handled by the outbox instead (see section 2).
 
 ### Step 4: IAM role that lets RDS invoke Lambda
 
@@ -184,7 +241,9 @@ It has a `UNIQUE (token, threshold_pct, period_key)` constraint.
 ### Step 12: Operate and upgrade
 
 **What:**
-- Watch the **backlog** (pending rows older than 5 min should be 0), **parked rows** (`attempts >= max_attempts`), the Lambda `Errors` alarm, and DLQ depth.
+- Watch both failure zones from section 2:
+  - **Database side (①)**, which CloudWatch can't see: the **backlog** (pending rows older than 5 min should be 0) and **parked rows** (`attempts >= max_attempts`). Use the queries in the README or `cron.job_run_details`.
+  - **Lambda side (②):** the `Errors` and DLQ-depth alarms. Set `alarm_sns_topic_arn` so they actually notify someone.
 - After every LiteLLM upgrade, re-run `scripts/apply-sql.sh`. It's idempotent.
 
 **Why:**
@@ -203,13 +262,15 @@ It has a `UNIQUE (token, threshold_pct, period_key)` constraint.
 
 ---
 
-## 4. Guarantees and limits
+## 5. Guarantees and limits
 
 | | |
 |---|---|
 | ✅ Never blocks LiteLLM | No network calls in the write transaction, and trigger errors are downgraded to warnings |
 | ✅ Once per threshold per period | Enforced by the `UNIQUE` constraint, and re-armed by a budget reset |
 | ✅ Self-healing dispatch | A failed invoke leaves the row pending, retried every 30 s up to `max_attempts` |
+| ✅ Failures are captured | Before Lambda: kept in the outbox (`last_error`). Inside Lambda: 2 retries, then the SQS DLQ plus alarms |
+| ⚠️ Partial observability | CloudWatch alarms cover the Lambda side only. The outbox backlog needs a query, or a custom metric. Alarms need an SNS topic to notify anyone |
 | ✅ Least privilege | RDS can invoke one function. The Lambda has no DB access or LiteLLM key |
 | ⚠️ Coupled to LiteLLM's schema | Pin the LiteLLM version and re-run tests and `apply-sql.sh` on upgrade |
 | ⚠️ Key budgets only | Budgets from a linked `budget_id`, and team, user or org budgets, aren't covered |
